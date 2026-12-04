@@ -81,6 +81,39 @@ object HeyboxDataRepository {
         }
     }
 
+    private val COMMENT_BR_REGEX = Regex("(?i)<(?:br\\s*/?|/p|/div)>")
+    private val COMMENT_HTML_TAG_REGEX = Regex("(?i)</?(?:a|br|p|div|span|img|font|b|i|u|strong|em|s|del|code|pre|blockquote|ul|ol|li|h[1-6]|at)\\b[^>]*>")
+    private val MULTI_NEWLINE_REGEX = Regex("\\n{3,}")
+
+    /**
+     * 评论/楼中楼专用轻量 HTML 清洗：
+     * 专门剥离小黑盒评论里的 <a data-user-id="..." href="https://api.xiaoheihe.cn/...">@用户名</a> 等标签，
+     * 保留 (∠・ω< )⌒☆ 等颜文字和普通符号，避免 @ 列表源码超长触发误截断与浪费 Token。
+     */
+    fun cleanCommentHtml(raw: String): String {
+        if (raw.isBlank()) return ""
+        val hasTag = raw.contains('<') && raw.contains('>')
+        val hasEntity = raw.contains('&')
+        if (!hasTag && !hasEntity) return raw.trim()
+
+        var text = raw
+        if (hasTag) {
+            text = COMMENT_BR_REGEX.replace(text, "\n")
+            text = COMMENT_HTML_TAG_REGEX.replace(text, "")
+        }
+        if (hasEntity) {
+            text = text
+                .replace("&nbsp;", " ")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&")
+        }
+        return MULTI_NEWLINE_REGEX.replace(text, "\n\n").trim()
+    }
+
     /**
      * 收到 OkHttp 响应数据时的统一分发处理
      */
@@ -249,7 +282,7 @@ object HeyboxDataRepository {
                 if (cId.isBlank()) continue
 
                 val parsedFloorNo = cObj.optInt("floor_num", cObj.optInt("floor", 0))
-                val cText = cObj.optString("text").ifBlank { cObj.optString("content") }
+                val cText = cleanCommentHtml(cObj.optString("text").ifBlank { cObj.optString("content") })
                 val cUser = cObj.optJSONObject("user")
                 val cAuthor = cUser?.optString("username") ?: ""
                 val isOp = cObj.optBoolean("is_link_owner") || cObj.optInt("is_link_owner") == 1
@@ -289,7 +322,7 @@ object HeyboxDataRepository {
         for (j in 0 until subArray.length()) {
             val sObj = subArray.optJSONObject(j) ?: continue
             val sId = sObj.optString("comment_id").ifBlank { sObj.optString("id") }
-            val sText = sObj.optString("text").ifBlank { sObj.optString("content") }
+            val sText = cleanCommentHtml(sObj.optString("text").ifBlank { sObj.optString("content") })
             val sUser = sObj.optJSONObject("user")
             val sAuthor = sUser?.optString("username") ?: ""
             val sOp = sObj.optBoolean("is_link_owner") || sObj.optInt("is_link_owner") == 1

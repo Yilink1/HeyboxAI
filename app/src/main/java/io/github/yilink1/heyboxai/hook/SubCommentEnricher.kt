@@ -513,7 +513,7 @@ object SubCommentEnricher {
         if (comment == null) return ""
         return try {
             val m = comment.javaClass.methods.firstOrNull { it.name == "getText" }
-            m?.invoke(comment)?.toString() ?: ""
+            HeyboxDataRepository.cleanCommentHtml(m?.invoke(comment)?.toString() ?: "")
         } catch (e: Exception) {
             ""
         }

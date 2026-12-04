@@ -1188,7 +1188,7 @@ object XiaoheihePostExtractor {
     private fun getCommentText(comment: Any): String {
         return try {
             val textMethod = comment.javaClass.methods.firstOrNull { it.name == "getText" }
-            textMethod?.invoke(comment) as? String ?: ""
+            HeyboxDataRepository.cleanCommentHtml(textMethod?.invoke(comment) as? String ?: "")
         } catch (e: Exception) {
             ""
         }
