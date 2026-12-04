@@ -186,7 +186,8 @@ object MainCommentPaginator {
         var terminationReason: TerminationReason = TerminationReason.MAX_PAGES_REACHED
         var cleanCompleted = false
 
-        Log.i(TAG, "开始静默拉取帖子 [$linkId] 后续主评论，预算 ${totalTimeoutMs}ms，初始楼层: $initialCount")
+        val sortFilter = HeyboxDataRepository.getSortFilter(linkId)
+        Log.i(TAG, "开始静默拉取帖子 [$linkId] 后续主评论，预算 ${totalTimeoutMs}ms，初始楼层: $initialCount，sortFilter=$sortFilter")
 
         for (pageIndex in 2..(1 + maxPages)) {
             // 严格检查剩余总预算截止时间
@@ -207,7 +208,7 @@ object MainCommentPaginator {
                 currentCursor,              // 2: last_val
                 emptyMap<String, String>(), // 3: extra map
                 "",                         // 4: h_src
-                "0",                        // 5: sort_filter
+                sortFilter,                 // 5: sort_filter（跟随宿主当前排序，兜底 "0"）
                 "0",                        // 6: owner_only
                 "0",                        // 7: hide_cy
                 "0",                        // 8: check_commented

@@ -51,6 +51,10 @@ object HeyboxDataRepository {
     // 主评论缓存：link_id -> Map<commentId, CachedComment>
     private val commentsCache = LruCache<String, LinkedHashMap<String, CachedComment>>(50)
 
+    // 帖子当前界面使用的评论排序参数：link_id -> sort_filter（热门/正序/倒序）
+    private val sortFilterCache = LruCache<String, String>(50)
+    private val SORT_FILTER_REGEX = Regex("""(?:^|[?&])sort_filter=([^&]+)""")
+
     // 最近活跃的 link_id
     @Volatile
     var lastActiveLinkId: String = ""
@@ -219,6 +223,9 @@ object HeyboxDataRepository {
         }
         if (linkId.isNotBlank()) {
             lastActiveLinkId = linkId
+            SORT_FILTER_REGEX.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { sf ->
+                sortFilterCache.put(linkId, sf)
+            }
         }
 
         // 2. 提取正文内容
@@ -409,5 +416,11 @@ object HeyboxDataRepository {
     fun getComments(linkId: String): List<CachedComment> {
         val map = commentsCache.get(linkId) ?: return emptyList()
         return synchronized(map) { map.values.toList() }
+    }
+
+    /** 读取宿主当前帖子最近一次请求使用的 sort_filter，未命中时安全回退默认 "0" */
+    fun getSortFilter(linkId: String): String {
+        if (linkId.isBlank()) return "0"
+        return sortFilterCache.get(linkId)?.takeIf { it.isNotBlank() } ?: "0"
     }
 }
