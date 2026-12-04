@@ -32,6 +32,11 @@ class AiClient(
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
+        // 复用连接池，仅收紧测试连接的读取超时，避免测试卡死干等 120s
+        private val testClient = client.newBuilder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         /** 把网络层 / 解析层异常翻成用户看得懂的中文，避免把 "Unable to resolve host ..." 原样展示 */
@@ -98,18 +103,19 @@ class AiClient(
     }
 
     /**
-     * 测试连通性：优先走真正用到的 chat/completions（max_tokens=1），
-     * 这样能同时验证 Key、端点和模型名；没填模型时退化为 GET /models。
+     * 测试连通性：与真实对话保持一致（不传 max_tokens，走 stream=true），
+     * 读到首个有效输出/思考 chunk 即刻断连返回成功，兼容推理模型与各类中转站；
+     * 没填模型时退化为 GET /models。
      */
     suspend fun testConnection(): TestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
-        try {
-            val request = if (model.isNotBlank()) {
+        val useStreamChat = model.isNotBlank()
+        val request = try {
+            if (useStreamChat) {
                 val body = mapOf(
                     "model" to model,
                     "messages" to listOf(mapOf("role" to "user", "content" to "hi")),
-                    "max_tokens" to 1,
-                    "stream" to false
+                    "stream" to true
                 )
                 Request.Builder()
                     .url("${normalizeBaseUrl()}chat/completions")
@@ -123,19 +129,111 @@ class AiClient(
                     .get()
                     .build()
             }
+        } catch (e: Exception) {
+            return@withContext TestResult(false, "网络错误: ${friendlyError(e)}", System.currentTimeMillis() - start)
+        }
 
-            client.newCall(request).execute().use { response ->
-                val latency = System.currentTimeMillis() - start
-                if (response.isSuccessful) {
-                    TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
-                } else {
+        val call = testClient.newCall(request)
+        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+            runCatching { call.cancel() }
+        }
+        try {
+            call.execute().use { response ->
+                val headerLatency = System.currentTimeMillis() - start
+                if (!response.isSuccessful) {
                     val errBody = runCatching { response.body?.string() }.getOrNull()
-                    TestResult(false, describeHttpError(response.code, errBody), latency)
+                    return@withContext TestResult(false, describeHttpError(response.code, errBody), headerLatency)
                 }
+                if (!useStreamChat) {
+                    return@withContext TestResult(true, "连接成功 (响应延迟: ${headerLatency}ms)", headerLatency)
+                }
+
+                val bodyStream = response.body?.byteStream()
+                    ?: return@withContext TestResult(false, "服务商返回空响应，请检查接口地址", headerLatency)
+
+                val reader = BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8))
+                var line: String?
+                var sawSse = false
+                var sawValidChoice = false
+                val nonSse = StringBuilder()
+
+                while (reader.readLine().also { line = it } != null) {
+                    currentCoroutineContext().ensureActive()
+                    val l = line?.trim() ?: continue
+                    if (l.isEmpty() || l.startsWith(":")) continue
+
+                    if (!l.startsWith("data:")) {
+                        if (!sawSse && nonSse.length < 65_536) nonSse.append(l)
+                        continue
+                    }
+
+                    sawSse = true
+                    val data = l.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    if (data.isEmpty()) continue
+
+                    val json = runCatching { gson.fromJson(data, JsonObject::class.java) }.getOrNull() ?: continue
+                    val err = json.get("error")
+                    if (err != null && !err.isJsonNull) {
+                        val detail = extractErrorDetail(data).ifBlank { err.toString().take(160) }
+                        runCatching { call.cancel() }
+                        return@withContext TestResult(false, "API 返回错误：$detail", System.currentTimeMillis() - start)
+                    }
+
+                    val choices = json.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+                    if (choices != null && choices.size() > 0) {
+                        sawValidChoice = true
+                        val choice0 = choices[0]?.takeIf { it.isJsonObject }?.asJsonObject
+                        val delta = choice0?.get("delta")?.takeIf { it.isJsonObject }?.asJsonObject
+                        val hasToken = delta != null && listOf("content", "reasoning_content", "reasoning").any { k ->
+                            val v = delta.get(k)
+                            v != null && !v.isJsonNull && v.isJsonPrimitive && v.asString.isNotEmpty()
+                        }
+                        val finishReason = choice0?.get("finish_reason")?.let { !it.isJsonNull } == true
+                        if (hasToken || finishReason) {
+                            val firstTokenLatency = System.currentTimeMillis() - start
+                            runCatching { call.cancel() }
+                            return@withContext TestResult(true, "连接成功 (响应延迟: ${firstTokenLatency}ms)", firstTokenLatency)
+                        }
+                    }
+                }
+
+                val latency = System.currentTimeMillis() - start
+                if (sawSse) {
+                    return@withContext if (sawValidChoice) {
+                        TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
+                    } else {
+                        TestResult(false, "服务商未返回有效响应，请检查模型名称或中转站配置", latency)
+                    }
+                }
+
+                // 兼容忽略 stream=true 直接返回整包 JSON 的服务商
+                if (nonSse.isNotEmpty()) {
+                    val raw = nonSse.toString()
+                    val json = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                    val err = json?.get("error")
+                    if (err != null && !err.isJsonNull) {
+                        val detail = extractErrorDetail(raw).ifBlank { err.toString().take(160) }
+                        return@withContext TestResult(false, "API 返回错误：$detail", latency)
+                    }
+                    val choices = json?.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+                    if (choices != null && choices.size() > 0) {
+                        return@withContext TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
+                    }
+                    val detail = extractErrorDetail(raw)
+                    val msg = if (detail.isNotEmpty()) "API 返回错误：$detail" else "服务商返回格式不兼容（非 OpenAI 格式）"
+                    return@withContext TestResult(false, msg, latency)
+                }
+
+                TestResult(false, "服务商返回空响应，请检查接口地址", latency)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             val latency = System.currentTimeMillis() - start
             TestResult(false, "网络错误: ${friendlyError(e)}", latency)
+        } finally {
+            handle?.dispose()
         }
     }
 
