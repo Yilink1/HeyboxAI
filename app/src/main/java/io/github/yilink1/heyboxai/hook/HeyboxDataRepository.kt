@@ -87,7 +87,7 @@ object HeyboxDataRepository {
     fun onNetworkResponse(url: String, jsonStr: String) {
         try {
             if (url.contains("comment/sub")) {
-                parseSubComments(jsonStr)
+                parseSubComments(url, jsonStr)
             } else if (url.contains("link/post") ||
                        url.contains("link/tree") ||
                        url.contains("api/news") ||
@@ -211,16 +211,24 @@ object HeyboxDataRepository {
             .ifBlank { result.optString("url") }
 
         if (linkId.isNotBlank() && (title.isNotBlank() || content.isNotBlank() || pageUrl.isNotBlank())) {
-            val cachedPost = CachedPost(
-                linkId = linkId,
-                title = title,
-                content = content,
-                author = author,
-                totalComments = totalComments,
-                pageUrl = pageUrl
-            )
-            postCache.put(linkId, cachedPost)
-            Log.i(TAG, "已成功缓存帖子正文: linkId=$linkId, title=$title, totalComments=$totalComments, len=${content.length}, pageUrl=$pageUrl")
+            val cachedPost = synchronized(postCache) {
+                val existing = postCache.get(linkId)
+                // 分页接口（如 link/tree）可能只带标题或空正文，合并时保留已有更完整的字段，避免覆写丢失
+                val mergedContent = when {
+                    content.isBlank() -> existing?.content ?: ""
+                    existing != null && existing.content.length > content.length -> existing.content
+                    else -> content
+                }
+                CachedPost(
+                    linkId = linkId,
+                    title = title.ifBlank { existing?.title ?: "" },
+                    content = mergedContent,
+                    author = author.ifBlank { existing?.author ?: "" },
+                    totalComments = if (totalComments > 0) totalComments else (existing?.totalComments ?: 0),
+                    pageUrl = pageUrl.ifBlank { existing?.pageUrl ?: "" }
+                ).also { postCache.put(linkId, it) }
+            }
+            Log.i(TAG, "已成功缓存帖子正文: linkId=$linkId, title=${cachedPost.title}, totalComments=${cachedPost.totalComments}, len=${cachedPost.content.length}, pageUrl=${cachedPost.pageUrl}")
         }
 
         // 3. 提取主评论列表
@@ -240,7 +248,7 @@ object HeyboxDataRepository {
                 val cId = cObj.optString("comment_id").ifBlank { cObj.optString("id") }
                 if (cId.isBlank()) continue
 
-                val floorNo = cObj.optInt("floor_num", cObj.optInt("floor", map.size + 1))
+                val parsedFloorNo = cObj.optInt("floor_num", cObj.optInt("floor", 0))
                 val cText = cObj.optString("text").ifBlank { cObj.optString("content") }
                 val cUser = cObj.optJSONObject("user")
                 val cAuthor = cUser?.optString("username") ?: ""
@@ -248,50 +256,85 @@ object HeyboxDataRepository {
                 val likeCount = cObj.optInt("praise_num", cObj.optInt("likes", 0))
                 val hasMedia = cObj.has("media") || cObj.has("images")
 
-                val comment = CachedComment(
-                    commentId = cId,
-                    floorNo = floorNo,
-                    author = cAuthor,
-                    content = cText,
-                    likeCount = likeCount,
-                    isOp = isOp,
-                    hasMedia = hasMedia
-                )
-
                 // 检查内嵌的楼中楼
                 val subArray = cObj.optJSONArray("sub_comments") ?: cObj.optJSONArray("reply_list")
-                if (subArray != null) {
-                    for (j in 0 until subArray.length()) {
-                        val sObj = subArray.optJSONObject(j) ?: continue
-                        val sId = sObj.optString("comment_id").ifBlank { sObj.optString("id") }
-                        val sText = sObj.optString("text").ifBlank { sObj.optString("content") }
-                        val sUser = sObj.optJSONObject("user")
-                        val sAuthor = sUser?.optString("username") ?: ""
-                        val sOp = sObj.optBoolean("is_link_owner") || sObj.optInt("is_link_owner") == 1
-                        val rUser = sObj.optJSONObject("reply_user") ?: sObj.optJSONObject("reply_to_user") ?: sObj.optJSONObject("to_user")
-                        val replyTo = rUser?.optString("username")?.ifBlank { rUser.optString("name") }
-                            ?: sObj.optString("reply_user_name").ifBlank { sObj.optString("reply_to") }
+                val incomingSubs = if (subArray != null) parseSubReplyArray(subArray) else emptyList()
 
-                        comment.subReplies.add(
-                            CachedSubReply(
-                                subIndex = j + 1,
-                                replyId = sId,
-                                author = sAuthor,
-                                content = sText,
-                                isOp = sOp,
-                                replyTo = replyTo
-                            )
-                        )
+                synchronized(map) {
+                    val existing = map[cId]
+                    val floorNo = if (parsedFloorNo > 0) parsedFloorNo else (existing?.floorNo ?: (map.size + 1))
+                    val comment = CachedComment(
+                        commentId = cId,
+                        floorNo = floorNo,
+                        author = cAuthor.ifBlank { existing?.author ?: "" },
+                        content = cText.ifBlank { existing?.content ?: "" },
+                        likeCount = maxOf(likeCount, existing?.likeCount ?: 0),
+                        isOp = isOp || (existing?.isOp == true),
+                        hasMedia = hasMedia || (existing?.hasMedia == true)
+                    )
+                    // 保留此前已补齐的楼中楼，再按 ID 去重合并本次响应中的预览回复
+                    if (existing != null) {
+                        mergeSubRepliesInto(comment.subReplies, existing.subReplies)
                     }
+                    mergeSubRepliesInto(comment.subReplies, incomingSubs)
+                    map[cId] = comment
                 }
-
-                synchronized(map) { map[cId] = comment }
             }
             Log.i(TAG, "已成功缓存评论列表: linkId=$linkId, 当前总楼层=${synchronized(map) { map.size }}")
         }
     }
 
-    private fun parseSubComments(jsonStr: String) {
+    private fun parseSubReplyArray(subArray: JSONArray): List<CachedSubReply> {
+        val list = mutableListOf<CachedSubReply>()
+        for (j in 0 until subArray.length()) {
+            val sObj = subArray.optJSONObject(j) ?: continue
+            val sId = sObj.optString("comment_id").ifBlank { sObj.optString("id") }
+            val sText = sObj.optString("text").ifBlank { sObj.optString("content") }
+            val sUser = sObj.optJSONObject("user")
+            val sAuthor = sUser?.optString("username") ?: ""
+            val sOp = sObj.optBoolean("is_link_owner") || sObj.optInt("is_link_owner") == 1
+            val rUser = sObj.optJSONObject("reply_user") ?: sObj.optJSONObject("reply_to_user") ?: sObj.optJSONObject("to_user")
+            val replyTo = rUser?.optString("username")?.ifBlank { rUser.optString("name") }
+                ?: sObj.optString("reply_user_name").ifBlank { sObj.optString("reply_to") }
+
+            list.add(
+                CachedSubReply(
+                    subIndex = j + 1,
+                    replyId = sId,
+                    author = sAuthor,
+                    content = sText,
+                    isOp = sOp,
+                    replyTo = replyTo
+                )
+            )
+        }
+        return list
+    }
+
+    private fun mergeSubRepliesInto(target: MutableList<CachedSubReply>, incoming: List<CachedSubReply>) {
+        if (incoming.isEmpty()) return
+        val existingIds = HashSet<String>(target.size)
+        val existingFallbackKeys = HashSet<String>(target.size)
+        for (item in target) {
+            if (item.replyId.isNotBlank()) {
+                existingIds.add(item.replyId)
+            } else {
+                existingFallbackKeys.add("${item.author}\u0000${item.content}")
+            }
+        }
+        for (item in incoming) {
+            val isDup = if (item.replyId.isNotBlank()) {
+                !existingIds.add(item.replyId)
+            } else {
+                !existingFallbackKeys.add("${item.author}\u0000${item.content}")
+            }
+            if (!isDup) {
+                target.add(item.copy(subIndex = target.size + 1))
+            }
+        }
+    }
+
+    private fun parseSubComments(url: String, jsonStr: String) {
         val root = JSONObject(jsonStr)
         val result = root.optJSONObject("result") ?: root.optJSONObject("data") ?: root
         val subArray = result.optJSONArray("sub_comments") ?: result.optJSONArray("comments") ?: return
@@ -299,34 +342,27 @@ object HeyboxDataRepository {
         val rootCommentId = result.optString("comment_id").ifBlank { result.optString("root_comment_id") }
         if (rootCommentId.isBlank()) return
 
-        // 寻找包含此 rootCommentId 的主评论
-        val linkId = lastActiveLinkId
-        val map = if (linkId.isNotBlank()) commentsCache.get(linkId) else null
-        val targetComment = map?.let { synchronized(it) { it[rootCommentId] } }
+        // 优先从响应或 URL 匹配 link_id，再兜底 lastActiveLinkId 与缓存快照反查，避免切帖时楼中楼串台
+        val linkId = result.optString("link_id")
+            .ifBlank { Regex("""link_id=(\d+)""").find(url)?.groupValues?.getOrNull(1) ?: "" }
+            .ifBlank { lastActiveLinkId }
+        val primaryMap = if (linkId.isNotBlank()) commentsCache.get(linkId) else null
+        var targetComment = primaryMap?.let { synchronized(it) { it[rootCommentId] } }
+        if (targetComment == null) {
+            for (map in commentsCache.snapshot().values) {
+                val found = synchronized(map) { map[rootCommentId] }
+                if (found != null) {
+                    targetComment = found
+                    break
+                }
+            }
+        }
 
         if (targetComment != null) {
-            targetComment.subReplies.clear()
-            for (j in 0 until subArray.length()) {
-                val sObj = subArray.optJSONObject(j) ?: continue
-                val sId = sObj.optString("comment_id").ifBlank { sObj.optString("id") }
-                val sText = sObj.optString("text").ifBlank { sObj.optString("content") }
-                val sUser = sObj.optJSONObject("user")
-                val sAuthor = sUser?.optString("username") ?: ""
-                val sOp = sObj.optBoolean("is_link_owner") || sObj.optInt("is_link_owner") == 1
-                val rUser = sObj.optJSONObject("reply_user") ?: sObj.optJSONObject("reply_to_user") ?: sObj.optJSONObject("to_user")
-                val replyTo = rUser?.optString("username")?.ifBlank { rUser.optString("name") }
-                    ?: sObj.optString("reply_user_name").ifBlank { sObj.optString("reply_to") }
-
-                targetComment.subReplies.add(
-                    CachedSubReply(
-                        subIndex = j + 1,
-                        replyId = sId,
-                        author = sAuthor,
-                        content = sText,
-                        isOp = sOp,
-                        replyTo = replyTo
-                    )
-                )
+            val incoming = parseSubReplyArray(subArray)
+            // 按 ID 去重追加而非清空，避免查看楼中楼第 2 页时把第 1 页冲掉
+            synchronized(targetComment) {
+                mergeSubRepliesInto(targetComment.subReplies, incoming)
             }
             Log.i(TAG, "已成功补齐楼中楼: rootId=$rootCommentId, 楼中楼数=${targetComment.subReplies.size}")
         }

@@ -634,6 +634,22 @@ object XiaoheihePostExtractor {
             }
         }
 
+        // 当反射未拿到宿主评论列表（如宿主改版）但网络嗅探层已缓存楼层时，保留已有嗅探结果，避免被空列表覆写；
+        // 仅看主楼模式下同样不抹除已有缓存楼层，避免用户切回其他范围时数据丢失。
+        if (scope == SummaryScope.MAIN_ONLY || (finalFloors.isEmpty() && baseData.processedFloors.isNotEmpty())) {
+            val adjustedReport = if (scope != SummaryScope.MAIN_ONLY) {
+                completenessReport.copy(mainFloorsCount = baseData.processedFloors.size)
+            } else {
+                completenessReport
+            }
+            return baseData.copy(
+                paginationResult = paginationResult,
+                enrichmentResult = enrichmentResult,
+                completenessReport = adjustedReport,
+                extractedScope = scope
+            )
+        }
+
         val extraSpam = enrichmentResult?.droppedPureCyCount ?: 0
         val res = if (finalFloors.isNotEmpty()) {
             processRawFloors(

@@ -86,6 +86,12 @@ class AiClient(
 
     private fun normalizeBaseUrl(): String {
         var url = baseUrl.trim()
+        if (url.isNotBlank() &&
+            !url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) {
+            url = "https://$url"
+        }
         // 兼容用户直接粘贴完整端点的情况
         url = url.removeSuffix("/").removeSuffix("/chat/completions").removeSuffix("/")
         return "$url/"
@@ -123,26 +129,13 @@ class AiClient(
                 if (response.isSuccessful) {
                     TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
                 } else {
-                    val code = response.code
-                    val desc = when (code) {
-                        401 -> "API Key 无效或未授权"
-                        403 -> "无权访问此模型或服务受限"
-                        404 -> "模型名称不存在或接口地址错误"
-                        429 -> "请求过于频繁或额度已用尽"
-                        in 500..599 -> "AI 服务端暂时异常"
-                        else -> "HTTP $code"
-                    }
-                    TestResult(false, "$desc ($code)", latency)
+                    val errBody = runCatching { response.body?.string() }.getOrNull()
+                    TestResult(false, describeHttpError(response.code, errBody), latency)
                 }
             }
         } catch (e: Exception) {
             val latency = System.currentTimeMillis() - start
-            val msg = when {
-                e is java.net.SocketTimeoutException -> "连接超时，请检查网络或代理"
-                e is java.net.UnknownHostException -> "无法解析接口域名，请检查网址"
-                else -> e.message ?: "未知网络错误"
-            }
-            TestResult(false, "网络错误: $msg", latency)
+            TestResult(false, "网络错误: ${friendlyError(e)}", latency)
         }
     }
 
@@ -160,7 +153,8 @@ class AiClient(
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    return@withContext Result.failure(Exception("获取失败 (HTTP ${response.code})"))
+                    val errBody = runCatching { response.body?.string() }.getOrNull()
+                    return@withContext Result.failure(Exception(describeHttpError(response.code, errBody)))
                 }
 
                 val body = response.body?.string() ?: return@withContext Result.failure(Exception("响应为空"))
