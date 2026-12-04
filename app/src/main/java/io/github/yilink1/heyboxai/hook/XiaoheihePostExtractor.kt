@@ -16,9 +16,8 @@ object XiaoheihePostExtractor {
 
     private const val TAG = "HeyboxAI_Extractor"
 
-    // 单条评论 / 全部楼层的字符预算，防止长帖撑爆模型上下文（小上下文模型会直接 400）
+    // 单条评论字符上限，防止单楼超长复制粘贴刷屏；不再对总楼层字数做硬截断
     private const val MAX_COMMENT_CHARS = 500
-    private const val MAX_FLOOR_CHARS = 40000
 
     private fun clip(text: String): String =
         if (text.length > MAX_COMMENT_CHARS) text.substring(0, MAX_COMMENT_CHARS) + "…(已截断)" else text
@@ -107,7 +106,6 @@ object XiaoheihePostExtractor {
             if (mainPostBody.isNotBlank()) {
                 sb.append(mainPostBody).append("\n\n")
             }
-            val bodyLen = sb.length
 
             when (scope) {
                 SummaryScope.MAIN_ONLY -> {}
@@ -115,13 +113,11 @@ object XiaoheihePostExtractor {
                 SummaryScope.TOP_50, SummaryScope.TOP_100 -> {
                     val count = formattedFloors.size.coerceAtMost(scope.floorLimit)
                     for (i in 0 until count) {
-                        if (sb.length - bodyLen > MAX_FLOOR_CHARS) break
                         sb.append(formattedFloors[i])
                     }
                 }
                 SummaryScope.ALL_LOADED -> {
                     for (floorStr in formattedFloors) {
-                        if (sb.length - bodyLen > MAX_FLOOR_CHARS) break
                         sb.append(floorStr)
                     }
                 }

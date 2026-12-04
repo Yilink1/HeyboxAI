@@ -1420,66 +1420,7 @@ class AiSummaryBottomSheet(
         }
         card.addView(modelEt)
 
-        // 6. 全帖最大抓取楼层数（药丸单选）
-        val floorLabel = TextView(activity).apply {
-            text = "全帖最多分析楼层 (主评论)"
-            textSize = 13f
-            setTextColor(pal.text)
-            paint.isFakeBoldText = true
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        card.addView(floorLabel)
-
-        var selectedMaxFloors = config.maxFloors
-        val floorRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(14)
-            }
-        }
-        val floorOptions = listOf(100, 200, 300, 500)
-        val floorChipViews = mutableListOf<TextView>()
-
-        fun updateFloorChips() {
-            for ((idx, fVal) in floorOptions.withIndex()) {
-                val tv = floorChipViews[idx]
-                val isSelected = (selectedMaxFloors == fVal)
-                tv.background = GradientDrawable().apply {
-                    if (isSelected) {
-                        setColor(pal.selectedBg)
-                        cornerRadius = dp(8).toFloat()
-                        setStroke(dp(1), pal.selectedStroke)
-                    } else {
-                        setColor(if (pal.dark) 0xFF202125.toInt() else 0xFFF5F6F8.toInt())
-                        cornerRadius = dp(8).toFloat()
-                    }
-                }
-                tv.setTextColor(if (isSelected) pal.selectedText else pal.chipText)
-            }
-        }
-
-        for (fVal in floorOptions) {
-            val fChip = TextView(activity).apply {
-                text = "$fVal 楼"
-                textSize = 12f
-                gravity = Gravity.CENTER
-                paint.isFakeBoldText = true
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (fVal != floorOptions.last()) rightMargin = dp(6)
-                }
-                setOnClickListener {
-                    selectedMaxFloors = fVal
-                    updateFloorChips()
-                }
-            }
-            floorChipViews.add(fChip)
-            floorRow.addView(fChip)
-        }
-        updateFloorChips()
-        card.addView(floorRow)
-
-        // 7. 测试状态栏
+        // 6. 测试状态栏
         val testStatusTv = TextView(activity).apply {
             text = ""
             textSize = 11f
@@ -1626,11 +1567,10 @@ class AiSummaryBottomSheet(
             }
 
             // 2. 保存全局配置
-            AiConfig.saveApiKeyLocally(activity, key, url, model, selectedMaxFloors)
+            AiConfig.saveApiKeyLocally(activity, key, url, model)
             // 更新当前上下文 config
             config = config.copy(
                 apiKey = key,
-                maxFloors = selectedMaxFloors,
                 baseUrl = if (url.isNotBlank()) url else config.baseUrl,
                 model = if (model.isNotBlank()) model else config.model
             )
@@ -1731,11 +1671,12 @@ class AiSummaryBottomSheet(
         }
         card.addView(searchEt)
 
-        // 读取当前服务商已勾选启用的模型集合
+        // 读取当前服务商已勾选启用的模型集合，仅保留本次拉取结果里真实存在的模型（自动剔除切换接口后残留的旧“幽灵模型”）
+        val modelSet = models.toSet()
         val savedEnabled = AiConfig.getEnabledModelsForProvider(activity, providerName)
-        val enabledSet = savedEnabled.toMutableSet()
-        // 若此前从未保存过启用列表，默认将当前输入框的模型（若在列表中）打勾
-        if (enabledSet.isEmpty() && config.model.isNotBlank() && models.contains(config.model)) {
+        val enabledSet = savedEnabled.filterTo(LinkedHashSet()) { it in modelSet }
+        // 若此前从未保存过启用列表（或切换接口后已清空），默认将当前模型（若在列表中）打勾
+        if (enabledSet.isEmpty() && config.model.isNotBlank() && config.model in modelSet) {
             enabledSet.add(config.model)
         }
 

@@ -14,7 +14,7 @@ object AiConfig {
 
     const val DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
     const val DEFAULT_MODEL = "deepseek-chat"
-    const val DEFAULT_MAX_FLOORS = 200
+    const val DEFAULT_MAX_FLOORS = 500
     const val DEFAULT_SYSTEM_PROMPT = """你是一个有帮助的 AI 助手，正在帮助用户理解和讨论一个小黑盒社区帖子。
 用户可能会就话题内容向你提问，请基于提供的上下文回答。
 请用 Markdown 格式回复。"""
@@ -39,7 +39,7 @@ object AiConfig {
         val apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
         val baseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
         val model = prefs.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
-        val maxFloors = prefs.getInt(KEY_MAX_FLOORS, DEFAULT_MAX_FLOORS)
+        val maxFloors = DEFAULT_MAX_FLOORS
         val promptRaw = prefs.getString(KEY_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
         val prompt = if (promptRaw.isBlank() ||
             promptRaw.contains("严禁") ||
