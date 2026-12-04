@@ -17,7 +17,7 @@ object XiaoheihePostExtractor {
     private const val TAG = "HeyboxAI_Extractor"
 
     // 单条评论字符上限，防止单楼超长复制粘贴刷屏；不再对总楼层字数做硬截断
-    private const val MAX_COMMENT_CHARS = 500
+    private const val MAX_COMMENT_CHARS = 600
 
     private fun clip(text: String): String =
         if (text.length > MAX_COMMENT_CHARS) text.substring(0, MAX_COMMENT_CHARS) + "…(已截断)" else text
