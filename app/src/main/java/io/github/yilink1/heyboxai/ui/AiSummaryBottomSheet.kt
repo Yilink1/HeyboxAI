@@ -852,21 +852,68 @@ class AiSummaryBottomSheet(
             var scopeNow = currentScope
             var client: AiClient? = null
             var charCount = 0
-            var lastRenderTime = 0L
-            var renderPending = false
+            var displayedLen = 0
+            var typewriterRunning = false
 
-            val renderNow = object : Runnable {
+            fun typewriterTickMs(): Long {
+                val len = displayedLen
+                val hasTable = len > 300 && replySb.indexOf("\n|") >= 0
+                return when {
+                    hasTable && len > 2000 -> 64L
+                    hasTable && len > 800 -> 48L
+                    len > 3500 -> 50L
+                    len > 1500 -> 36L
+                    else -> 28L
+                }
+            }
+
+            fun advanceDisplayed(minStepsToCatchUp: Int = 5) {
+                val total = replySb.length
+                if (displayedLen >= total) return
+                val backlog = total - displayedLen
+                val step = when {
+                    backlog <= 2 -> 1
+                    backlog <= 6 -> 2
+                    backlog <= 18 -> (backlog + 3) / 4
+                    else -> (backlog + minStepsToCatchUp - 1) / minStepsToCatchUp
+                }
+                var nextEnd = (displayedLen + step).coerceAtMost(total)
+                // 避免在 UTF-16 代理对中间切断（防止单帧出现乱码方块）
+                if (nextEnd < total && Character.isHighSurrogate(replySb[nextEnd - 1])) {
+                    nextEnd++
+                }
+                // 避免把 ** 粗体标记拆成单个 * 导致单帧闪烁
+                if (nextEnd < total && replySb[nextEnd - 1] == '*' && replySb[nextEnd] == '*') {
+                    nextEnd++
+                }
+                displayedLen = nextEnd.coerceAtMost(total)
+                updateStreamingBubble(replySb.substring(0, displayedLen))
+                statusTv.setTextColor(pal.text3)
+                statusTv.text = "正在生成 · 输出 ~${(charCount * 0.65).toInt()} Token"
+            }
+
+            val typewriterTick = object : Runnable {
                 override fun run() {
-                    renderPending = false
-                    lastRenderTime = System.currentTimeMillis()
-                    updateStreamingBubble(replySb.toString())
-                    statusTv.setTextColor(pal.text3)
-                    statusTv.text = "正在生成 · 输出 ~${(charCount * 0.65).toInt()} Token"
+                    if (displayedLen < replySb.length) {
+                        advanceDisplayed()
+                    }
+                    if (displayedLen < replySb.length) {
+                        statusTv.postDelayed(this, typewriterTickMs())
+                    } else {
+                        typewriterRunning = false
+                    }
+                }
+            }
+            fun kickTypewriter() {
+                if (!typewriterRunning) {
+                    typewriterRunning = true
+                    // 首字/新段落到达立即出字，0ms 起步不拖延迟
+                    typewriterTick.run()
                 }
             }
             fun stopRenderTimer() {
-                statusTv.removeCallbacks(renderNow)
-                renderPending = false
+                statusTv.removeCallbacks(typewriterTick)
+                typewriterRunning = false
             }
 
             fun commit() {
@@ -916,25 +963,18 @@ class AiSummaryBottomSheet(
                 c.chatStream(apiMsgs).collect { chunk ->
                     replySb.append(chunk)
                     charCount += chunk.length
-                    // 内容越长，整段 Markdown 重排越贵，节流间隔随之放宽
-                    val interval = when {
-                        replySb.length < 1500 -> 80L
-                        replySb.length < 4000 -> 150L
-                        else -> 250L
-                    }
-                    val wait = interval - (System.currentTimeMillis() - lastRenderTime)
-                    if (wait <= 0L) {
-                        statusTv.removeCallbacks(renderNow)
-                        renderNow.run()
-                    } else if (!renderPending) {
-                        // 尾沿补渲染：流停顿时最后一小段不会一直卡着不显示
-                        renderPending = true
-                        statusTv.postDelayed(renderNow, wait)
-                    }
+                    kickTypewriter()
                 }
                 stopRenderTimer()
                 if (replySb.isEmpty()) {
                     throw IOException("模型未返回任何正文，请检查模型名称或更换模型")
+                }
+                // 流结束后若还剩少量缓冲尾巴，约 120ms 内快速平滑追完再定稿（不生硬跳变也不拖慢）
+                var tailFrames = 0
+                while (displayedLen < replySb.length && tailFrames < 5) {
+                    advanceDisplayed(minStepsToCatchUp = (5 - tailFrames).coerceAtLeast(1))
+                    tailFrames++
+                    if (displayedLen < replySb.length) delay(24L)
                 }
                 updateStreamingBubble(replySb.toString())
                 finalizeStreamingBubble(replySb.toString())
