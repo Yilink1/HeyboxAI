@@ -47,6 +47,9 @@ class HeyboxHookModule : XposedModule() {
         // 0. 安装跨版本稳定的 OkHttp 网络层数据嗅探器
         HeyboxNetworkSniffer.install(this, classLoader)
 
+        // 0.5 监听宿主评论分页请求参数，记录每个帖子当前选中的排序方式（热门 / 正序 / 倒序）
+        hookSortFilterTracker(classLoader)
+
         // 1. 安装 ViewPager 测量异常防护盾（彻底阻断小黑盒自身 PagerAdapter 数量不同步导致的闪退）
         protectViewPager(classLoader)
 
@@ -113,6 +116,40 @@ class HeyboxHookModule : XposedModule() {
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed or skipped hook for $activityName: ${e.message}")
             }
+        }
+    }
+
+    /**
+     * 监听宿主 LinkPostRepository 主评论分页入口，在宿主加载第 1 页或切换排序（热门/正序/倒序）时
+     * 记录该帖实际的 sort_filter（如 hot / time_aes / time_desc），供后台静默翻页保持一致。
+     */
+    private fun hookSortFilterTracker(classLoader: ClassLoader) {
+        try {
+            val repoClass = classLoader.loadClass("com.max.feature.community.repository.LinkPostRepository")
+            val method = XiaoheiheFingerprintHelper.findMainCommentPaginateMethod(repoClass) ?: run {
+                Log.w(TAG, "未找到 LinkPostRepository 分页方法，跳过排序同步 Hook")
+                return
+            }
+            hook(method)
+                .setPriority(XposedInterface.PRIORITY_LOWEST)
+                .intercept { chain ->
+                    try {
+                        val args = chain.args
+                        if (args.size >= 6) {
+                            val linkId = args[0] as? String
+                            val page = args[1] as? String
+                            val sortFilter = args[5] as? String
+                            // 仅记录宿主第 1 页加载/切换排序时的参数，避免插件自身翻页（page >= 2）反向覆盖
+                            if (!linkId.isNullOrBlank() && !sortFilter.isNullOrBlank() && (page == "1" || page == "0" || page.isNullOrBlank())) {
+                                HeyboxDataRepository.recordSortFilter(linkId, sortFilter)
+                            }
+                        }
+                    } catch (ignored: Throwable) {}
+                    chain.proceed()
+                }
+            Log.i(TAG, "成功安装评论排序监听: ${repoClass.simpleName}.${method.name}")
+        } catch (e: Throwable) {
+            Log.w(TAG, "安装评论排序监听跳过: ${e.message}")
         }
     }
 

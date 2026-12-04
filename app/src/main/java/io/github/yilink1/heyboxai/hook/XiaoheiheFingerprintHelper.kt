@@ -214,8 +214,11 @@ object XiaoheiheFingerprintHelper {
      * 特征：12 个参数，第 4 个参数为 Map 类型，末尾参数为 Continuation
      * 注意：跨 ClassLoader 时 Map::class.java.isAssignableFrom 会假阴性，按类名判断
      */
-    fun findMainCommentPaginateMethod(repo: Any): Method? {
-        val methods = repo.javaClass.methods
+    fun findMainCommentPaginateMethod(repo: Any): Method? =
+        findMainCommentPaginateMethod(repo.javaClass)
+
+    fun findMainCommentPaginateMethod(clazz: Class<*>): Method? {
+        val methods = clazz.methods
 
         // ① 优先匹配已知历史名 "h"
         val legacyH = methods.firstOrNull { it.name == "h" && it.parameterCount == 12 }
@@ -224,16 +227,19 @@ object XiaoheiheFingerprintHelper {
         fun isMapType(t: Class<*>): Boolean =
             t.name == "java.util.Map" || Map::class.java.isAssignableFrom(t)
 
+        fun isContinuationType(t: Class<*>): Boolean =
+            t.name.contains("Continuation") || t.name.startsWith("kotlin.coroutines.")
+
         // ② 签名特征匹配：参数总量 12，且第 4 个参数为 Map，且末尾参数为 Continuation
         return methods.firstOrNull { m ->
             if (m.parameterCount != 12) return@firstOrNull false
             val pTypes = m.parameterTypes
             pTypes[0] == String::class.java &&
                 isMapType(pTypes[3]) &&
-                pTypes[11].name.contains("Continuation")
+                isContinuationType(pTypes[11])
         } ?: methods.firstOrNull { m ->
             // 次级容错：参数总量 12 且末尾为 Continuation
-            m.parameterCount == 12 && m.parameterTypes[11].name.contains("Continuation")
+            m.parameterCount == 12 && isContinuationType(m.parameterTypes[11])
         }
     }
 

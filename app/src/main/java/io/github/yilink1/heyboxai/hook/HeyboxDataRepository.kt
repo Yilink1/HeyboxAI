@@ -418,6 +418,13 @@ object HeyboxDataRepository {
         return synchronized(map) { map.values.toList() }
     }
 
+    /** 记录宿主当前帖子使用的评论排序参数（如 hot / time_aes / time_desc） */
+    fun recordSortFilter(linkId: String, sortFilter: String) {
+        if (linkId.isBlank() || sortFilter.isBlank()) return
+        sortFilterCache.put(linkId, sortFilter)
+        Log.i(TAG, "记录帖子排序: linkId=$linkId, sortFilter=$sortFilter")
+    }
+
     /** 读取宿主当前帖子最近一次请求使用的 sort_filter，未命中时安全回退默认 "0" */
     fun getSortFilter(linkId: String): String {
         if (linkId.isBlank()) return "0"

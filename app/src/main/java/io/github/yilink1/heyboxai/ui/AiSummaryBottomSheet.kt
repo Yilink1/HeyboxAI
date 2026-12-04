@@ -21,6 +21,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.InputType
+import android.text.Spanned
 import android.text.TextUtils
 import android.util.Log
 import android.util.LruCache
@@ -42,6 +43,7 @@ import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.tables.TablePlugin
+import io.noties.markwon.ext.tables.TableRowSpan
 import kotlinx.coroutines.*
 import java.io.IOException
 
@@ -294,6 +296,34 @@ class AiSummaryBottomSheet(
                         .headingBreakHeight(0)
                         .headingTextSizeMultipliers(floatArrayOf(1.3f, 1.2f, 1.1f, 1.05f, 1f, 1f))
                         .thematicBreakColor(pal.stroke)
+                }
+
+                override fun beforeSetText(textView: TextView, markdown: Spanned) {
+                    // Markwon TableRowSpan 首次 getSize() 时还没测量列宽，会先按单行高度排版，
+                    // 等下一帧 draw() 才重排撑开；流式输出频繁 setMarkdown 会反复触发“压扁→撑开”抽搐。
+                    // 这里在 setText 前用 TextView 已知内容宽度预构建行内 Layout，首帧即可精准排版。
+                    val contentWidth = (textView.width - textView.paddingLeft - textView.paddingRight)
+                        .takeIf { it > 0 }
+                        ?: textView.layout?.width
+                        ?: 0
+                    if (contentWidth <= 0) return
+
+                    val rows = markdown.getSpans(0, markdown.length, TableRowSpan::class.java)
+                    if (rows.isNullOrEmpty()) return
+
+                    val measureCanvas = object : Canvas() {
+                        override fun getWidth(): Int = contentWidth
+                    }
+                    val paint = textView.paint
+                    for (row in rows) {
+                        val start = markdown.getSpanStart(row)
+                        val end = markdown.getSpanEnd(row)
+                        if (start >= 0 && end >= start) {
+                            runCatching {
+                                row.draw(measureCanvas, markdown, start, end, 0f, 0, 0, 0, paint)
+                            }
+                        }
+                    }
                 }
             })
             .build()
@@ -748,9 +778,26 @@ class AiSummaryBottomSheet(
         if (scopeEnum == XiaoheihePostExtractor.SummaryScope.MAIN_ONLY) return
         // 每次都重新读配置，设置面板里改完抓取深度立即生效
         config = AiConfig.loadFromProvider(activity)
-        // 只有当前数据已经针对该 scope 完成过深度补齐时才跳过
-        val isAlreadyEnriched = (currentData.enrichmentResult != null && currentData.extractedScope == scopeEnum)
+        // 只有当前数据已经针对该 scope 完成过深度补齐且确实拿到了楼层时才跳过；
+        // 若点开 AI 按钮时宿主还在加载评论/切排序，首次快照可能为空，不能永久锁死为“无评论”。
+        val isAlreadyEnriched = (currentData.enrichmentResult != null &&
+                currentData.extractedScope == scopeEnum &&
+                currentData.formattedFloors.isNotEmpty())
         if (!force && isAlreadyEnriched) return
+
+        // 若当前快照的基础评论为空，重新从宿主 ViewModel 取一次最新快照（保留已提取的 WebView 正文）
+        if (currentData.baseComments.isEmpty() || currentData.formattedFloors.isEmpty()) {
+            try {
+                val fresh = XiaoheihePostExtractor.extractBasePost(activity)
+                if (fresh.baseComments.isNotEmpty() || fresh.formattedFloors.isNotEmpty()) {
+                    currentData = fresh.copy(
+                        title = currentData.title.ifBlank { fresh.title },
+                        mainPostBody = if (currentData.hasCompleteBody) currentData.mainPostBody else fresh.mainPostBody,
+                        pageUrl = currentData.pageUrl.ifBlank { fresh.pageUrl }
+                    )
+                }
+            } catch (ignored: Throwable) {}
+        }
 
         statusTv.text = "正在整理帖子讨论..."
         try {
